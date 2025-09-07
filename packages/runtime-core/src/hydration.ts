@@ -1,0 +1,999 @@
+import {
+  Fragment,
+  Static,
+  Text,
+  Comment as VComment,
+  type VNode,
+  type VNodeHook,
+  createTextVNode,
+  createVNode,
+  invokeVNodeHook,
+  normalizeVNode,
+} from './vnode'
+import { flushPostFlushCbs } from './scheduler'
+import type { ComponentInternalInstance, ComponentOptions } from './component'
+import { invokeDirectiveHook } from './directives'
+import { warn } from './warning'
+import {
+  PatchFlags,
+  ShapeFlags,
+  def,
+  getEscapedCssVarName,
+  includeBooleanAttr,
+  isBooleanAttr,
+  isKnownHtmlAttr,
+  isKnownSvgAttr,
+  isOn,
+  isRenderableAttrValue,
+  isReservedProp,
+  isString,
+  normalizeClass,
+  normalizeCssVarValue,
+  normalizeStyle,
+  stringifyStyle,
+} from '@vue/shared'
+import { type RendererInternals, needTransition } from './renderer'
+import { setRef } from './rendererTemplateRef'
+import {
+  type SuspenseBoundary,
+  type SuspenseImpl,
+  queueEffectWithSuspense,
+} from './components/Suspense'
+import type { TeleportImpl, TeleportVNode } from './components/Teleport'
+import { isAsyncWrapper } from './apiAsyncComponent'
+import { isReactive } from '@vue/reactivity'
+import { updateHOCHostEl } from './componentRenderUtils'
+
+export type RootHydrateFunction = (
+  vnode: VNode<Node, Element>,
+  container: (Element | ShadowRoot) & { _vnode?: VNode },
+) => void
+
+export enum DOMNodeTypes {
+  ELEMENT = 1,
+  TEXT = 3,
+  COMMENT = 8,
+}
+
+let hasLoggedMismatchError = false
+const logMismatchError = () => {
+  if (__TEST__ || hasLoggedMismatchError) {
+    return
+  }
+  
+  console.error('Hydration completed but contains mismatches.')
+  hasLoggedMismatchError = true
+}
+
+const isSVGContainer = (container: Element) =>
+  container.namespaceURI!.includes('svg') &&
+  container.tagName !== 'foreignObject'
+
+const isMathMLContainer = (container: Element) =>
+  container.namespaceURI!.includes('MathML')
+
+const getContainerType = (
+  container: Element | ShadowRoot,
+): 'svg' | 'mathml' | undefined => {
+  if (container.nodeType !== DOMNodeTypes.ELEMENT) return undefined
+  if (isSVGContainer(container as Element)) return 'svg'
+  if (isMathMLContainer(container as Element)) return 'mathml'
+  return undefined
+}
+
+export const isComment = (node: Node): node is Comment =>
+  node.nodeType === DOMNodeTypes.COMMENT
+
+
+
+
+
+
+export function createHydrationFunctions(
+  rendererInternals: RendererInternals<Node, Element>,
+): [
+  RootHydrateFunction,
+  (
+    node: Node,
+    vnode: VNode,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    optimized?: boolean,
+  ) => Node | null,
+] {
+  const {
+    mt: mountComponent,
+    p: patch,
+    o: {
+      patchProp,
+      createText,
+      nextSibling,
+      parentNode,
+      remove,
+      insert,
+      createComment,
+    },
+  } = rendererInternals
+
+  const hydrate: RootHydrateFunction = (vnode, container) => {
+    if (!container.hasChildNodes()) {
+      ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+        warn(
+          `Attempting to hydrate existing markup but container is empty. ` +
+            `Performing full mount instead.`,
+        )
+      patch(null, vnode, container)
+      flushPostFlushCbs()
+      container._vnode = vnode
+      return
+    }
+
+    hydrateNode(container.firstChild!, vnode, null, null, null)
+    flushPostFlushCbs()
+    container._vnode = vnode
+  }
+
+  const hydrateNode = (
+    node: Node,
+    vnode: VNode,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    optimized = false,
+  ): Node | null => {
+    optimized = optimized || !!vnode.dynamicChildren
+    const isFragmentStart = isComment(node) && node.data === '['
+    const onMismatch = () =>
+      handleMismatch(
+        node,
+        vnode,
+        parentComponent,
+        parentSuspense,
+        slotScopeIds,
+        isFragmentStart,
+      )
+
+    const { type, ref, shapeFlag, patchFlag } = vnode
+    let domType = node.nodeType
+    vnode.el = node
+
+    if (__DEV__ || __FEATURE_PROD_DEVTOOLS__) {
+      def(node, '__vnode', vnode, true)
+      def(node, '__vueParentComponent', parentComponent, true)
+    }
+
+    if (patchFlag === PatchFlags.BAIL) {
+      optimized = false
+      vnode.dynamicChildren = null
+    }
+
+    let nextNode: Node | null = null
+    switch (type) {
+      case Text:
+        if (domType !== DOMNodeTypes.TEXT) {
+          
+          
+          if (vnode.children === '') {
+            insert((vnode.el = createText('')), parentNode(node)!, node)
+            nextNode = node
+          } else {
+            nextNode = onMismatch()
+          }
+        } else {
+          if ((node as Text).data !== vnode.children) {
+            ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+              warn(
+                `Hydration text mismatch in`,
+                node.parentNode,
+                `\n  - rendered on server: ${JSON.stringify(
+                  (node as Text).data,
+                )}` +
+                  `\n  - expected on client: ${JSON.stringify(vnode.children)}`,
+              )
+            logMismatchError()
+            ;(node as Text).data = vnode.children as string
+          }
+          nextNode = nextSibling(node)
+        }
+        break
+      case VComment:
+        if (isTemplateNode(node)) {
+          nextNode = nextSibling(node)
+          
+          
+          replaceNode(
+            (vnode.el = node.content.firstChild!),
+            node,
+            parentComponent,
+          )
+        } else if (domType !== DOMNodeTypes.COMMENT || isFragmentStart) {
+          nextNode = onMismatch()
+        } else {
+          nextNode = nextSibling(node)
+        }
+        break
+      case Static:
+        if (isFragmentStart) {
+          
+          node = nextSibling(node)!
+          domType = node.nodeType
+        }
+        if (domType === DOMNodeTypes.ELEMENT || domType === DOMNodeTypes.TEXT) {
+          
+          nextNode = node
+          
+          
+          const needToAdoptContent = !(vnode.children as string).length
+          for (let i = 0; i < vnode.staticCount!; i++) {
+            if (needToAdoptContent)
+              vnode.children +=
+                nextNode.nodeType === DOMNodeTypes.ELEMENT
+                  ? (nextNode as Element).outerHTML
+                  : (nextNode as Text).data
+            if (i === vnode.staticCount! - 1) {
+              vnode.anchor = nextNode
+            }
+            nextNode = nextSibling(nextNode)!
+          }
+          return isFragmentStart ? nextSibling(nextNode) : nextNode
+        } else {
+          onMismatch()
+        }
+        break
+      case Fragment:
+        if (!isFragmentStart) {
+          nextNode = onMismatch()
+        } else {
+          nextNode = hydrateFragment(
+            node as Comment,
+            vnode,
+            parentComponent,
+            parentSuspense,
+            slotScopeIds,
+            optimized,
+          )
+        }
+        break
+      default:
+        if (shapeFlag & ShapeFlags.ELEMENT) {
+          if (
+            (domType !== DOMNodeTypes.ELEMENT ||
+              (vnode.type as string).toLowerCase() !==
+                (node as Element).tagName.toLowerCase()) &&
+            !isTemplateNode(node)
+          ) {
+            nextNode = onMismatch()
+          } else {
+            nextNode = hydrateElement(
+              node as Element,
+              vnode,
+              parentComponent,
+              parentSuspense,
+              slotScopeIds,
+              optimized,
+            )
+          }
+        } else if (shapeFlag & ShapeFlags.COMPONENT) {
+          
+          
+          
+          vnode.slotScopeIds = slotScopeIds
+          const container = parentNode(node)!
+
+          
+          if (isFragmentStart) {
+            
+            
+            
+            nextNode = locateClosingAnchor(node)
+          } else if (isComment(node) && node.data === 'teleport start') {
+            
+            
+            nextNode = locateClosingAnchor(node, node.data, 'teleport end')
+          } else {
+            nextNode = nextSibling(node)
+          }
+
+          mountComponent(
+            vnode,
+            container,
+            null,
+            parentComponent,
+            parentSuspense,
+            getContainerType(container),
+            optimized,
+          )
+
+          
+          
+          
+          
+          if (
+            isAsyncWrapper(vnode) &&
+            !(vnode.type as ComponentOptions).__asyncResolved
+          ) {
+            let subTree
+            if (isFragmentStart) {
+              subTree = createVNode(Fragment)
+              subTree.anchor = nextNode
+                ? nextNode.previousSibling
+                : container.lastChild
+            } else {
+              subTree =
+                node.nodeType === 3 ? createTextVNode('') : createVNode('div')
+            }
+            subTree.el = node
+            vnode.component!.subTree = subTree
+          }
+        } else if (shapeFlag & ShapeFlags.TELEPORT) {
+          if (domType !== DOMNodeTypes.COMMENT) {
+            nextNode = onMismatch()
+          } else {
+            nextNode = (vnode.type as typeof TeleportImpl).hydrate(
+              node,
+              vnode as TeleportVNode,
+              parentComponent,
+              parentSuspense,
+              slotScopeIds,
+              optimized,
+              rendererInternals,
+              hydrateChildren,
+            )
+          }
+        } else if (__FEATURE_SUSPENSE__ && shapeFlag & ShapeFlags.SUSPENSE) {
+          nextNode = (vnode.type as typeof SuspenseImpl).hydrate(
+            node,
+            vnode,
+            parentComponent,
+            parentSuspense,
+            getContainerType(parentNode(node)!),
+            slotScopeIds,
+            optimized,
+            rendererInternals,
+            hydrateNode,
+          )
+        } else if (__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) {
+          warn('Invalid HostVNode type:', type, `(${typeof type})`)
+        }
+    }
+
+    if (ref != null) {
+      setRef(ref, null, parentSuspense, vnode)
+    }
+
+    return nextNode
+  }
+
+  const hydrateElement = (
+    el: Element,
+    vnode: VNode,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    optimized: boolean,
+  ) => {
+    optimized = optimized || !!vnode.dynamicChildren
+    const { type, props, patchFlag, shapeFlag, dirs, transition } = vnode
+    
+    
+    
+    const forcePatch = type === 'input' || type === 'option'
+    
+    
+    if (__DEV__ || forcePatch || patchFlag !== PatchFlags.CACHED) {
+      if (dirs) {
+        invokeDirectiveHook(vnode, null, parentComponent, 'created')
+      }
+
+      
+      let needCallTransitionHooks = false
+      if (isTemplateNode(el)) {
+        needCallTransitionHooks =
+          needTransition(
+            null, 
+            transition,
+          ) &&
+          parentComponent &&
+          parentComponent.vnode.props &&
+          parentComponent.vnode.props.appear
+
+        const content = (el as HTMLTemplateElement).content
+          .firstChild as Element & { $cls?: string }
+
+        if (needCallTransitionHooks) {
+          const cls = content.getAttribute('class')
+          if (cls) content.$cls = cls
+          transition!.beforeEnter(content)
+        }
+
+        
+        replaceNode(content, el, parentComponent)
+        vnode.el = el = content
+      }
+
+      
+      if (
+        shapeFlag & ShapeFlags.ARRAY_CHILDREN &&
+        
+        !(props && (props.innerHTML || props.textContent))
+      ) {
+        let next = hydrateChildren(
+          el.firstChild,
+          vnode,
+          el,
+          parentComponent,
+          parentSuspense,
+          slotScopeIds,
+          optimized,
+        )
+        let hasWarned = false
+        while (next) {
+          if (!isMismatchAllowed(el, MismatchTypes.CHILDREN)) {
+            if (
+              (__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+              !hasWarned
+            ) {
+              warn(
+                `Hydration children mismatch on`,
+                el,
+                `\nServer rendered element contains more child nodes than client vdom.`,
+              )
+              hasWarned = true
+            }
+            logMismatchError()
+          }
+
+          
+          const cur = next
+          next = next.nextSibling
+          remove(cur)
+        }
+      } else if (shapeFlag & ShapeFlags.TEXT_CHILDREN) {
+        
+        
+        
+        let clientText = vnode.children as string
+        if (
+          clientText[0] === '\n' &&
+          (el.tagName === 'PRE' || el.tagName === 'TEXTAREA')
+        ) {
+          clientText = clientText.slice(1)
+        }
+        if (el.textContent !== clientText) {
+          if (!isMismatchAllowed(el, MismatchTypes.TEXT)) {
+            ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+              warn(
+                `Hydration text content mismatch on`,
+                el,
+                `\n  - rendered on server: ${el.textContent}` +
+                  `\n  - expected on client: ${vnode.children as string}`,
+              )
+            logMismatchError()
+          }
+
+          el.textContent = vnode.children as string
+        }
+      }
+
+      
+      if (props) {
+        if (
+          __DEV__ ||
+          __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__ ||
+          forcePatch ||
+          !optimized ||
+          patchFlag & (PatchFlags.FULL_PROPS | PatchFlags.NEED_HYDRATION)
+        ) {
+          const isCustomElement = el.tagName.includes('-')
+          for (const key in props) {
+            
+            if (
+              (__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+              
+              
+              !(dirs && dirs.some(d => d.dir.created)) &&
+              propHasMismatch(el, key, props[key], vnode, parentComponent)
+            ) {
+              logMismatchError()
+            }
+            if (
+              (forcePatch &&
+                (key.endsWith('value') || key === 'indeterminate')) ||
+              (isOn(key) && !isReservedProp(key)) ||
+              
+              key[0] === '.' ||
+              isCustomElement
+            ) {
+              patchProp(el, key, null, props[key], undefined, parentComponent)
+            }
+          }
+        } else if (props.onClick) {
+          
+          
+          patchProp(
+            el,
+            'onClick',
+            null,
+            props.onClick,
+            undefined,
+            parentComponent,
+          )
+        } else if (patchFlag & PatchFlags.STYLE && isReactive(props.style)) {
+          
+          
+          
+          for (const key in props.style) props.style[key]
+        }
+      }
+
+      
+      let vnodeHooks: VNodeHook | null | undefined
+      if ((vnodeHooks = props && props.onVnodeBeforeMount)) {
+        invokeVNodeHook(vnodeHooks, parentComponent, vnode)
+      }
+      if (dirs) {
+        invokeDirectiveHook(vnode, null, parentComponent, 'beforeMount')
+      }
+      if (
+        (vnodeHooks = props && props.onVnodeMounted) ||
+        dirs ||
+        needCallTransitionHooks
+      ) {
+        queueEffectWithSuspense(() => {
+          vnodeHooks && invokeVNodeHook(vnodeHooks, parentComponent, vnode)
+          needCallTransitionHooks && transition!.enter(el)
+          dirs && invokeDirectiveHook(vnode, null, parentComponent, 'mounted')
+        }, parentSuspense)
+      }
+    }
+
+    return el.nextSibling
+  }
+
+  const hydrateChildren = (
+    node: Node | null,
+    parentVNode: VNode,
+    container: Element,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    optimized: boolean,
+  ): Node | null => {
+    optimized = optimized || !!parentVNode.dynamicChildren
+    const children = parentVNode.children as VNode[]
+    const l = children.length
+    let hasWarned = false
+    for (let i = 0; i < l; i++) {
+      const vnode = optimized
+        ? children[i]
+        : (children[i] = normalizeVNode(children[i]))
+      const isText = vnode.type === Text
+      if (node) {
+        if (isText && !optimized) {
+          
+          
+          
+          
+          if (i + 1 < l && normalizeVNode(children[i + 1]).type === Text) {
+            
+            
+            insert(
+              createText(
+                (node as Text).data.slice((vnode.children as string).length),
+              ),
+              container,
+              nextSibling(node),
+            )
+            ;(node as Text).data = vnode.children as string
+          }
+        }
+        node = hydrateNode(
+          node,
+          vnode,
+          parentComponent,
+          parentSuspense,
+          slotScopeIds,
+          optimized,
+        )
+      } else if (isText && !vnode.children) {
+        
+        
+        insert((vnode.el = createText('')), container)
+      } else {
+        if (!isMismatchAllowed(container, MismatchTypes.CHILDREN)) {
+          if (
+            (__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+            !hasWarned
+          ) {
+            warn(
+              `Hydration children mismatch on`,
+              container,
+              `\nServer rendered element contains fewer child nodes than client vdom.`,
+            )
+            hasWarned = true
+          }
+          logMismatchError()
+        }
+
+        
+        patch(
+          null,
+          vnode,
+          container,
+          null,
+          parentComponent,
+          parentSuspense,
+          getContainerType(container),
+          slotScopeIds,
+        )
+      }
+    }
+    return node
+  }
+
+  const hydrateFragment = (
+    node: Comment,
+    vnode: VNode,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    optimized: boolean,
+  ) => {
+    const { slotScopeIds: fragmentSlotScopeIds } = vnode
+    if (fragmentSlotScopeIds) {
+      slotScopeIds = slotScopeIds
+        ? slotScopeIds.concat(fragmentSlotScopeIds)
+        : fragmentSlotScopeIds
+    }
+
+    const container = parentNode(node)!
+    const next = hydrateChildren(
+      nextSibling(node)!,
+      vnode,
+      container,
+      parentComponent,
+      parentSuspense,
+      slotScopeIds,
+      optimized,
+    )
+    if (next && isComment(next) && next.data === ']') {
+      return nextSibling((vnode.anchor = next))
+    } else {
+      
+      
+      logMismatchError()
+
+      
+      insert((vnode.anchor = createComment(`]`)), container, next)
+      return next
+    }
+  }
+
+  const handleMismatch = (
+    node: Node,
+    vnode: VNode,
+    parentComponent: ComponentInternalInstance | null,
+    parentSuspense: SuspenseBoundary | null,
+    slotScopeIds: string[] | null,
+    isFragment: boolean,
+  ): Node | null => {
+    if (!isMismatchAllowed(node.parentElement!, MismatchTypes.CHILDREN)) {
+      ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
+        warn(
+          `Hydration node mismatch:\n- rendered on server:`,
+          node,
+          node.nodeType === DOMNodeTypes.TEXT
+            ? `(text)`
+            : isComment(node) && node.data === '['
+              ? `(start of fragment)`
+              : ``,
+          `\n- expected on client:`,
+          vnode.type,
+        )
+      logMismatchError()
+    }
+
+    vnode.el = null
+
+    if (isFragment) {
+      
+      const end = locateClosingAnchor(node)
+      while (true) {
+        const next = nextSibling(node)
+        if (next && next !== end) {
+          remove(next)
+        } else {
+          break
+        }
+      }
+    }
+
+    const next = nextSibling(node)
+    const container = parentNode(node)!
+    remove(node)
+
+    patch(
+      null,
+      vnode,
+      container,
+      next,
+      parentComponent,
+      parentSuspense,
+      getContainerType(container),
+      slotScopeIds,
+    )
+    
+    if (parentComponent) {
+      parentComponent.vnode.el = vnode.el
+      updateHOCHostEl(parentComponent, vnode.el)
+    }
+    return next
+  }
+
+  
+  const locateClosingAnchor = (
+    node: Node | null,
+    open = '[',
+    close = ']',
+  ): Node | null => {
+    let match = 0
+    while (node) {
+      node = nextSibling(node)
+      if (node && isComment(node)) {
+        if (node.data === open) match++
+        if (node.data === close) {
+          if (match === 0) {
+            return nextSibling(node)
+          } else {
+            match--
+          }
+        }
+      }
+    }
+    return node
+  }
+
+  const replaceNode = (
+    newNode: Node,
+    oldNode: Node,
+    parentComponent: ComponentInternalInstance | null,
+  ): void => {
+    
+    const parentNode = oldNode.parentNode
+    if (parentNode) {
+      parentNode.replaceChild(newNode, oldNode)
+    }
+
+    
+    let parent = parentComponent
+    while (parent) {
+      if (parent.vnode.el === oldNode) {
+        parent.vnode.el = parent.subTree.el = newNode
+      }
+      parent = parent.parent
+    }
+  }
+
+  const isTemplateNode = (node: Node): node is HTMLTemplateElement => {
+    return (
+      node.nodeType === DOMNodeTypes.ELEMENT &&
+      (node as Element).tagName === 'TEMPLATE'
+    )
+  }
+
+  return [hydrate, hydrateNode]
+}
+
+
+function propHasMismatch(
+  el: Element & { $cls?: string },
+  key: string,
+  clientValue: any,
+  vnode: VNode,
+  instance: ComponentInternalInstance | null,
+): boolean {
+  let mismatchType: MismatchTypes | undefined
+  let mismatchKey: string | undefined
+  let actual: string | boolean | null | undefined
+  let expected: string | boolean | null | undefined
+  if (key === 'class') {
+    
+    
+    if (el.$cls) {
+      actual = el.$cls
+      delete el.$cls
+    } else {
+      actual = el.getAttribute('class')
+    }
+    expected = normalizeClass(clientValue)
+    if (!isSetEqual(toClassSet(actual || ''), toClassSet(expected))) {
+      mismatchType = MismatchTypes.CLASS
+      mismatchKey = `class`
+    }
+  } else if (key === 'style') {
+    
+    actual = el.getAttribute('style') || ''
+    expected = isString(clientValue)
+      ? clientValue
+      : stringifyStyle(normalizeStyle(clientValue))
+    const actualMap = toStyleMap(actual)
+    const expectedMap = toStyleMap(expected)
+    
+    if (vnode.dirs) {
+      for (const { dir, value } of vnode.dirs) {
+        
+        if (dir.name === 'show' && !value) {
+          expectedMap.set('display', 'none')
+        }
+      }
+    }
+
+    if (instance) {
+      resolveCssVars(instance, vnode, expectedMap)
+    }
+
+    if (!isMapEqual(actualMap, expectedMap)) {
+      mismatchType = MismatchTypes.STYLE
+      mismatchKey = 'style'
+    }
+  } else if (
+    (el instanceof SVGElement && isKnownSvgAttr(key)) ||
+    (el instanceof HTMLElement && (isBooleanAttr(key) || isKnownHtmlAttr(key)))
+  ) {
+    if (isBooleanAttr(key)) {
+      actual = el.hasAttribute(key)
+      expected = includeBooleanAttr(clientValue)
+    } else if (clientValue == null) {
+      actual = el.hasAttribute(key)
+      expected = false
+    } else {
+      if (el.hasAttribute(key)) {
+        actual = el.getAttribute(key)
+      } else if (key === 'value' && el.tagName === 'TEXTAREA') {
+        
+        actual = (el as HTMLTextAreaElement).value
+      } else {
+        actual = false
+      }
+      expected = isRenderableAttrValue(clientValue)
+        ? String(clientValue)
+        : false
+    }
+    if (actual !== expected) {
+      mismatchType = MismatchTypes.ATTRIBUTE
+      mismatchKey = key
+    }
+  }
+
+  if (mismatchType != null && !isMismatchAllowed(el, mismatchType)) {
+    const format = (v: any) =>
+      v === false ? `(not rendered)` : `${mismatchKey}="${v}"`
+    const preSegment = `Hydration ${MismatchTypeString[mismatchType]} mismatch on`
+    const postSegment =
+      `\n  - rendered on server: ${format(actual)}` +
+      `\n  - expected on client: ${format(expected)}` +
+      `\n  Note: this mismatch is check-only. The DOM will not be rectified ` +
+      `in production due to performance overhead.` +
+      `\n  You should fix the source of the mismatch.`
+    if (__TEST__) {
+      
+      
+      warn(`${preSegment} ${el.tagName}${postSegment}`)
+    } else {
+      warn(preSegment, el, postSegment)
+    }
+    return true
+  }
+  return false
+}
+
+function toClassSet(str: string): Set<string> {
+  return new Set(str.trim().split(/\s+/))
+}
+
+function isSetEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) {
+    return false
+  }
+  for (const s of a) {
+    if (!b.has(s)) {
+      return false
+    }
+  }
+  return true
+}
+
+function toStyleMap(str: string): Map<string, string> {
+  const styleMap: Map<string, string> = new Map()
+  for (const item of str.split(';')) {
+    let [key, value] = item.split(':')
+    key = key.trim()
+    value = value && value.trim()
+    if (key && value) {
+      styleMap.set(key, value)
+    }
+  }
+  return styleMap
+}
+
+function isMapEqual(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) {
+    return false
+  }
+  for (const [key, value] of a) {
+    if (value !== b.get(key)) {
+      return false
+    }
+  }
+  return true
+}
+
+function resolveCssVars(
+  instance: ComponentInternalInstance,
+  vnode: VNode,
+  expectedMap: Map<string, string>,
+) {
+  const root = instance.subTree
+  if (
+    instance.getCssVars &&
+    (vnode === root ||
+      (root &&
+        root.type === Fragment &&
+        (root.children as VNode[]).includes(vnode)))
+  ) {
+    const cssVars = instance.getCssVars()
+    for (const key in cssVars) {
+      const value = normalizeCssVarValue(cssVars[key])
+      expectedMap.set(`--${getEscapedCssVarName(key, false)}`, value)
+    }
+  }
+  if (vnode === root && instance.parent) {
+    resolveCssVars(instance.parent, instance.vnode, expectedMap)
+  }
+}
+
+const allowMismatchAttr = 'data-allow-mismatch'
+
+enum MismatchTypes {
+  TEXT = 0,
+  CHILDREN = 1,
+  CLASS = 2,
+  STYLE = 3,
+  ATTRIBUTE = 4,
+}
+
+const MismatchTypeString: Record<MismatchTypes, string> = {
+  [MismatchTypes.TEXT]: 'text',
+  [MismatchTypes.CHILDREN]: 'children',
+  [MismatchTypes.CLASS]: 'class',
+  [MismatchTypes.STYLE]: 'style',
+  [MismatchTypes.ATTRIBUTE]: 'attribute',
+} as const
+
+function isMismatchAllowed(
+  el: Element | null,
+  allowedType: MismatchTypes,
+): boolean {
+  if (
+    allowedType === MismatchTypes.TEXT ||
+    allowedType === MismatchTypes.CHILDREN
+  ) {
+    while (el && !el.hasAttribute(allowMismatchAttr)) {
+      el = el.parentElement
+    }
+  }
+  const allowedAttr = el && el.getAttribute(allowMismatchAttr)
+  if (allowedAttr == null) {
+    return false
+  } else if (allowedAttr === '') {
+    return true
+  } else {
+    const list = allowedAttr.split(',')
+    
+    if (allowedType === MismatchTypes.TEXT && list.includes('children')) {
+      return true
+    }
+    return list.includes(MismatchTypeString[allowedType])
+  }
+}

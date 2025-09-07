@@ -1,0 +1,128 @@
+import {
+  type ComponentOptions,
+  type ConcreteComponent,
+  currentInstance,
+  getComponentName,
+} from '../component'
+import { currentRenderingInstance } from '../componentRenderContext'
+import type { Directive } from '../directives'
+import { camelize, capitalize, isString } from '@vue/shared'
+import { warn } from '../warning'
+import type { VNodeTypes } from '../vnode'
+
+export const COMPONENTS = 'components'
+export const DIRECTIVES = 'directives'
+export const FILTERS = 'filters'
+
+export type AssetTypes = typeof COMPONENTS | typeof DIRECTIVES | typeof FILTERS
+
+
+export function resolveComponent(
+  name: string,
+  maybeSelfReference?: boolean,
+): ConcreteComponent | string {
+  return resolveAsset(COMPONENTS, name, true, maybeSelfReference) || name
+}
+
+export const NULL_DYNAMIC_COMPONENT: unique symbol = Symbol.for('v-ndc')
+
+
+export function resolveDynamicComponent(component: unknown): VNodeTypes {
+  if (isString(component)) {
+    return resolveAsset(COMPONENTS, component, false) || component
+  } else {
+    
+    return (component || NULL_DYNAMIC_COMPONENT) as any
+  }
+}
+
+
+export function resolveDirective(name: string): Directive | undefined {
+  return resolveAsset(DIRECTIVES, name)
+}
+
+
+export function resolveFilter(name: string): Function | undefined {
+  return resolveAsset(FILTERS, name)
+}
+
+
+function resolveAsset(
+  type: typeof COMPONENTS,
+  name: string,
+  warnMissing?: boolean,
+  maybeSelfReference?: boolean,
+): ConcreteComponent | undefined
+
+function resolveAsset(
+  type: typeof DIRECTIVES,
+  name: string,
+): Directive | undefined
+
+
+function resolveAsset(type: typeof FILTERS, name: string): Function | undefined
+
+function resolveAsset(
+  type: AssetTypes,
+  name: string,
+  warnMissing = true,
+  maybeSelfReference = false,
+) {
+  const instance = currentRenderingInstance || currentInstance
+  if (instance) {
+    const Component = instance.type
+
+    
+    if (type === COMPONENTS) {
+      const selfName = getComponentName(
+        Component,
+        false ,
+      )
+      if (
+        selfName &&
+        (selfName === name ||
+          selfName === camelize(name) ||
+          selfName === capitalize(camelize(name)))
+      ) {
+        return Component
+      }
+    }
+
+    const res =
+      
+      
+      resolve(instance[type] || (Component as ComponentOptions)[type], name) ||
+      
+      resolve(instance.appContext[type], name)
+
+    if (!res && maybeSelfReference) {
+      
+      return Component
+    }
+
+    if (__DEV__ && warnMissing && !res) {
+      const extra =
+        type === COMPONENTS
+          ? `\nIf this is a native custom element, make sure to exclude it from ` +
+            `component resolution via compilerOptions.isCustomElement.`
+          : ``
+      warn(`Failed to resolve ${type.slice(0, -1)}: ${name}${extra}`)
+    }
+
+    return res
+  } else if (__DEV__) {
+    warn(
+      `resolve${capitalize(type.slice(0, -1))} ` +
+        `can only be used in render() or setup().`,
+    )
+  }
+}
+
+function resolve(registry: Record<string, any> | undefined, name: string) {
+  return (
+    registry &&
+    (registry[name] ||
+      registry[camelize(name)] ||
+      registry[capitalize(camelize(name))])
+  )
+}

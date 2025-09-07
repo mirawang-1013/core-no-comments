@@ -1,0 +1,678 @@
+import {
+  type Component,
+  type ComponentInternalInstance,
+  type Data,
+  getComponentPublicInstance,
+  isStatefulComponent,
+} from './component'
+import { nextTick, queueJob } from './scheduler'
+import {
+  type OnCleanup,
+  type WatchOptions,
+  type WatchStopHandle,
+  instanceWatch,
+} from './apiWatch'
+import {
+  EMPTY_OBJ,
+  type IfAny,
+  NOOP,
+  type Prettify,
+  type UnionToIntersection,
+  extend,
+  hasOwn,
+  isFunction,
+  isGloballyAllowed,
+  isString,
+} from '@vue/shared'
+import {
+  ReactiveFlags,
+  type ShallowUnwrapRef,
+  TrackOpTypes,
+  type UnwrapNestedRefs,
+  shallowReadonly,
+  toRaw,
+  track,
+} from '@vue/reactivity'
+import {
+  type ComponentInjectOptions,
+  type ComponentOptionsBase,
+  type ComponentOptionsMixin,
+  type ComponentProvideOptions,
+  type ComputedOptions,
+  type ExtractComputedReturns,
+  type InjectToObject,
+  type MergedComponentOptionsOverride,
+  type MethodOptions,
+  type OptionTypesKeys,
+  type OptionTypesType,
+  resolveMergedOptions,
+  shouldCacheAccess,
+} from './componentOptions'
+import type { EmitFn, EmitsOptions } from './componentEmits'
+import type { SlotsType, UnwrapSlotsType } from './componentSlots'
+import { markAttrsAccessed } from './componentRenderUtils'
+import { currentRenderingInstance } from './componentRenderContext'
+import { warn } from './warning'
+import { installCompatInstanceProperties } from './compat/instance'
+import type { Directive } from './directives'
+
+
+export interface ComponentCustomProperties {}
+
+type IsDefaultMixinComponent<T> = T extends ComponentOptionsMixin
+  ? ComponentOptionsMixin extends T
+    ? true
+    : false
+  : false
+
+type MixinToOptionTypes<T> =
+  T extends ComponentOptionsBase<
+    infer P,
+    infer B,
+    infer D,
+    infer C,
+    infer M,
+    infer Mixin,
+    infer Extends,
+    any,
+    any,
+    infer Defaults,
+    any,
+    any,
+    any,
+    any,
+    any,
+    any,
+    any
+  >
+    ? OptionTypesType<P & {}, B & {}, D & {}, C & {}, M & {}, Defaults & {}> &
+        IntersectionMixin<Mixin> &
+        IntersectionMixin<Extends>
+    : never
+
+
+type ExtractMixin<T> = {
+  Mixin: MixinToOptionTypes<T>
+}[T extends ComponentOptionsMixin ? 'Mixin' : never]
+
+export type IntersectionMixin<T> =
+  IsDefaultMixinComponent<T> extends true
+    ? OptionTypesType
+    : UnionToIntersection<ExtractMixin<T>>
+
+export type UnwrapMixinsType<
+  T,
+  Type extends OptionTypesKeys,
+> = T extends OptionTypesType ? T[Type] : never
+
+type EnsureNonVoid<T> = T extends void ? {} : T
+
+export type ComponentPublicInstanceConstructor<
+  T extends ComponentPublicInstance<
+    Props,
+    RawBindings,
+    D,
+    C,
+    M
+  > = ComponentPublicInstance<any>,
+  Props = any,
+  RawBindings = any,
+  D = any,
+  C extends ComputedOptions = ComputedOptions,
+  M extends MethodOptions = MethodOptions,
+> = {
+  __isFragment?: never
+  __isTeleport?: never
+  __isSuspense?: never
+  new (...args: any[]): T
+}
+
+
+export type CreateComponentPublicInstance<
+  P = {},
+  B = {},
+  D = {},
+  C extends ComputedOptions = {},
+  M extends MethodOptions = {},
+  Mixin extends ComponentOptionsMixin = ComponentOptionsMixin,
+  Extends extends ComponentOptionsMixin = ComponentOptionsMixin,
+  E extends EmitsOptions = {},
+  PublicProps = P,
+  Defaults = {},
+  MakeDefaultsOptional extends boolean = false,
+  I extends ComponentInjectOptions = {},
+  S extends SlotsType = {},
+  PublicMixin = IntersectionMixin<Mixin> & IntersectionMixin<Extends>,
+  PublicP = UnwrapMixinsType<PublicMixin, 'P'> & EnsureNonVoid<P>,
+  PublicB = UnwrapMixinsType<PublicMixin, 'B'> & EnsureNonVoid<B>,
+  PublicD = UnwrapMixinsType<PublicMixin, 'D'> & EnsureNonVoid<D>,
+  PublicC extends ComputedOptions = UnwrapMixinsType<PublicMixin, 'C'> &
+    EnsureNonVoid<C>,
+  PublicM extends MethodOptions = UnwrapMixinsType<PublicMixin, 'M'> &
+    EnsureNonVoid<M>,
+  PublicDefaults = UnwrapMixinsType<PublicMixin, 'Defaults'> &
+    EnsureNonVoid<Defaults>,
+> = ComponentPublicInstance<
+  PublicP,
+  PublicB,
+  PublicD,
+  PublicC,
+  PublicM,
+  E,
+  PublicProps,
+  PublicDefaults,
+  MakeDefaultsOptional,
+  ComponentOptionsBase<
+    P,
+    B,
+    D,
+    C,
+    M,
+    Mixin,
+    Extends,
+    E,
+    string,
+    Defaults,
+    {},
+    string,
+    S
+  >,
+  I,
+  S
+>
+
+
+export type CreateComponentPublicInstanceWithMixins<
+  P = {},
+  B = {},
+  D = {},
+  C extends ComputedOptions = {},
+  M extends MethodOptions = {},
+  Mixin extends ComponentOptionsMixin = ComponentOptionsMixin,
+  Extends extends ComponentOptionsMixin = ComponentOptionsMixin,
+  E extends EmitsOptions = {},
+  PublicProps = P,
+  Defaults = {},
+  MakeDefaultsOptional extends boolean = false,
+  I extends ComponentInjectOptions = {},
+  S extends SlotsType = {},
+  LC extends Record<string, Component> = {},
+  Directives extends Record<string, Directive> = {},
+  Exposed extends string = string,
+  TypeRefs extends Data = {},
+  TypeEl extends Element = any,
+  Provide extends ComponentProvideOptions = ComponentProvideOptions,
+  
+  PublicMixin = IntersectionMixin<Mixin> & IntersectionMixin<Extends>,
+  PublicP = UnwrapMixinsType<PublicMixin, 'P'> & EnsureNonVoid<P>,
+  PublicB = UnwrapMixinsType<PublicMixin, 'B'> & EnsureNonVoid<B>,
+  PublicD = UnwrapMixinsType<PublicMixin, 'D'> & EnsureNonVoid<D>,
+  PublicC extends ComputedOptions = UnwrapMixinsType<PublicMixin, 'C'> &
+    EnsureNonVoid<C>,
+  PublicM extends MethodOptions = UnwrapMixinsType<PublicMixin, 'M'> &
+    EnsureNonVoid<M>,
+  PublicDefaults = UnwrapMixinsType<PublicMixin, 'Defaults'> &
+    EnsureNonVoid<Defaults>,
+> = ComponentPublicInstance<
+  PublicP,
+  PublicB,
+  PublicD,
+  PublicC,
+  PublicM,
+  E,
+  PublicProps,
+  PublicDefaults,
+  MakeDefaultsOptional,
+  ComponentOptionsBase<
+    P,
+    B,
+    D,
+    C,
+    M,
+    Mixin,
+    Extends,
+    E,
+    string,
+    Defaults,
+    {},
+    string,
+    S,
+    LC,
+    Directives,
+    Exposed,
+    Provide
+  >,
+  I,
+  S,
+  Exposed,
+  TypeRefs,
+  TypeEl
+>
+
+export type ExposedKeys<
+  T,
+  Exposed extends string & keyof T,
+> = '' extends Exposed ? T : Pick<T, Exposed>
+
+
+
+export type ComponentPublicInstance<
+  P = {}, 
+  B = {}, 
+  D = {}, 
+  C extends ComputedOptions = {},
+  M extends MethodOptions = {},
+  E extends EmitsOptions = {},
+  PublicProps = {},
+  Defaults = {},
+  MakeDefaultsOptional extends boolean = false,
+  Options = ComponentOptionsBase<any, any, any, any, any, any, any, any, any>,
+  I extends ComponentInjectOptions = {},
+  S extends SlotsType = {},
+  Exposed extends string = '',
+  TypeRefs extends Data = {},
+  TypeEl extends Element = any,
+> = {
+  $: ComponentInternalInstance
+  $data: D
+  $props: MakeDefaultsOptional extends true
+    ? Partial<Defaults> & Omit<Prettify<P> & PublicProps, keyof Defaults>
+    : Prettify<P> & PublicProps
+  $attrs: Data
+  $refs: Data & TypeRefs
+  $slots: UnwrapSlotsType<S>
+  $root: ComponentPublicInstance | null
+  $parent: ComponentPublicInstance | null
+  $host: Element | null
+  $emit: EmitFn<E>
+  $el: TypeEl
+  $options: Options & MergedComponentOptionsOverride
+  $forceUpdate: () => void
+  $nextTick: typeof nextTick
+  $watch<T extends string | ((...args: any) => any)>(
+    source: T,
+    cb: T extends (...args: any) => infer R
+      ? (...args: [R, R, OnCleanup]) => any
+      : (...args: [any, any, OnCleanup]) => any,
+    options?: WatchOptions,
+  ): WatchStopHandle
+} & ExposedKeys<
+  IfAny<
+    P,
+    P,
+    Readonly<Defaults> & Omit<P, keyof ShallowUnwrapRef<B> | keyof Defaults>
+  > &
+    ShallowUnwrapRef<B> &
+    UnwrapNestedRefs<D> &
+    ExtractComputedReturns<C> &
+    M &
+    ComponentCustomProperties &
+    InjectToObject<I>,
+  Exposed
+>
+
+export type PublicPropertiesMap = Record<
+  string,
+  (i: ComponentInternalInstance) => any
+>
+
+
+const getPublicInstance = (
+  i: ComponentInternalInstance | null,
+): ComponentPublicInstance | ComponentInternalInstance['exposed'] | null => {
+  if (!i) return null
+  if (isStatefulComponent(i)) return getComponentPublicInstance(i)
+  return getPublicInstance(i.parent)
+}
+
+export const publicPropertiesMap: PublicPropertiesMap =
+  
+  
+   extend(Object.create(null), {
+    $: i => i,
+    $el: i => i.vnode.el,
+    $data: i => i.data,
+    $props: i => (__DEV__ ? shallowReadonly(i.props) : i.props),
+    $attrs: i => (__DEV__ ? shallowReadonly(i.attrs) : i.attrs),
+    $slots: i => (__DEV__ ? shallowReadonly(i.slots) : i.slots),
+    $refs: i => (__DEV__ ? shallowReadonly(i.refs) : i.refs),
+    $parent: i => getPublicInstance(i.parent),
+    $root: i => getPublicInstance(i.root),
+    $host: i => i.ce,
+    $emit: i => i.emit,
+    $options: i => (__FEATURE_OPTIONS_API__ ? resolveMergedOptions(i) : i.type),
+    $forceUpdate: i =>
+      i.f ||
+      (i.f = () => {
+        queueJob(i.update)
+      }),
+    $nextTick: i => i.n || (i.n = nextTick.bind(i.proxy!)),
+    $watch: i => (__FEATURE_OPTIONS_API__ ? instanceWatch.bind(i) : NOOP),
+  } as PublicPropertiesMap)
+
+if (__COMPAT__) {
+  installCompatInstanceProperties(publicPropertiesMap)
+}
+
+enum AccessTypes {
+  OTHER,
+  SETUP,
+  DATA,
+  PROPS,
+  CONTEXT,
+}
+
+export interface ComponentRenderContext {
+  [key: string]: any
+  _: ComponentInternalInstance
+}
+
+export const isReservedPrefix = (key: string): key is '_' | '$' =>
+  key === '_' || key === '$'
+
+const hasSetupBinding = (state: Data, key: string) =>
+  state !== EMPTY_OBJ && !state.__isScriptSetup && hasOwn(state, key)
+
+export const PublicInstanceProxyHandlers: ProxyHandler<any> = {
+  get({ _: instance }: ComponentRenderContext, key: string) {
+    if (key === ReactiveFlags.SKIP) {
+      return true
+    }
+
+    const { ctx, setupState, data, props, accessCache, type, appContext } =
+      instance
+
+    
+    if (__DEV__ && key === '__isVue') {
+      return true
+    }
+
+    
+    
+    
+    
+    
+    
+    let normalizedProps
+    if (key[0] !== '$') {
+      const n = accessCache![key]
+      if (n !== undefined) {
+        switch (n) {
+          case AccessTypes.SETUP:
+            return setupState[key]
+          case AccessTypes.DATA:
+            return data[key]
+          case AccessTypes.CONTEXT:
+            return ctx[key]
+          case AccessTypes.PROPS:
+            return props![key]
+          
+        }
+      } else if (hasSetupBinding(setupState, key)) {
+        accessCache![key] = AccessTypes.SETUP
+        return setupState[key]
+      } else if (data !== EMPTY_OBJ && hasOwn(data, key)) {
+        accessCache![key] = AccessTypes.DATA
+        return data[key]
+      } else if (
+        
+        
+        (normalizedProps = instance.propsOptions[0]) &&
+        hasOwn(normalizedProps, key)
+      ) {
+        accessCache![key] = AccessTypes.PROPS
+        return props![key]
+      } else if (ctx !== EMPTY_OBJ && hasOwn(ctx, key)) {
+        accessCache![key] = AccessTypes.CONTEXT
+        return ctx[key]
+      } else if (!__FEATURE_OPTIONS_API__ || shouldCacheAccess) {
+        accessCache![key] = AccessTypes.OTHER
+      }
+    }
+
+    const publicGetter = publicPropertiesMap[key]
+    let cssModule, globalProperties
+    
+    if (publicGetter) {
+      if (key === '$attrs') {
+        track(instance.attrs, TrackOpTypes.GET, '')
+        __DEV__ && markAttrsAccessed()
+      } else if (__DEV__ && key === '$slots') {
+        
+        track(instance, TrackOpTypes.GET, key)
+      }
+      return publicGetter(instance)
+    } else if (
+      
+      (cssModule = type.__cssModules) &&
+      (cssModule = cssModule[key])
+    ) {
+      return cssModule
+    } else if (ctx !== EMPTY_OBJ && hasOwn(ctx, key)) {
+      
+      accessCache![key] = AccessTypes.CONTEXT
+      return ctx[key]
+    } else if (
+      
+      ((globalProperties = appContext.config.globalProperties),
+      hasOwn(globalProperties, key))
+    ) {
+      if (__COMPAT__) {
+        const desc = Object.getOwnPropertyDescriptor(globalProperties, key)!
+        if (desc.get) {
+          return desc.get.call(instance.proxy)
+        } else {
+          const val = globalProperties[key]
+          return isFunction(val) ? extend(val.bind(instance.proxy), val) : val
+        }
+      } else {
+        return globalProperties[key]
+      }
+    } else if (
+      __DEV__ &&
+      currentRenderingInstance &&
+      (!isString(key) ||
+        
+        
+        key.indexOf('__v') !== 0)
+    ) {
+      if (data !== EMPTY_OBJ && isReservedPrefix(key[0]) && hasOwn(data, key)) {
+        warn(
+          `Property ${JSON.stringify(
+            key,
+          )} must be accessed via $data because it starts with a reserved ` +
+            `character ("$" or "_") and is not proxied on the render context.`,
+        )
+      } else if (instance === currentRenderingInstance) {
+        warn(
+          `Property ${JSON.stringify(key)} was accessed during render ` +
+            `but is not defined on instance.`,
+        )
+      }
+    }
+  },
+
+  set(
+    { _: instance }: ComponentRenderContext,
+    key: string,
+    value: any,
+  ): boolean {
+    const { data, setupState, ctx } = instance
+    if (hasSetupBinding(setupState, key)) {
+      setupState[key] = value
+      return true
+    } else if (
+      __DEV__ &&
+      setupState.__isScriptSetup &&
+      hasOwn(setupState, key)
+    ) {
+      warn(`Cannot mutate <script setup> binding "${key}" from Options API.`)
+      return false
+    } else if (data !== EMPTY_OBJ && hasOwn(data, key)) {
+      data[key] = value
+      return true
+    } else if (hasOwn(instance.props, key)) {
+      __DEV__ && warn(`Attempting to mutate prop "${key}". Props are readonly.`)
+      return false
+    }
+    if (key[0] === '$' && key.slice(1) in instance) {
+      __DEV__ &&
+        warn(
+          `Attempting to mutate public property "${key}". ` +
+            `Properties starting with $ are reserved and readonly.`,
+        )
+      return false
+    } else {
+      if (__DEV__ && key in instance.appContext.config.globalProperties) {
+        Object.defineProperty(ctx, key, {
+          enumerable: true,
+          configurable: true,
+          value,
+        })
+      } else {
+        ctx[key] = value
+      }
+    }
+    return true
+  },
+
+  has(
+    {
+      _: { data, setupState, accessCache, ctx, appContext, propsOptions, type },
+    }: ComponentRenderContext,
+    key: string,
+  ) {
+    let normalizedProps, cssModules
+    return !!(
+      accessCache![key] ||
+      (data !== EMPTY_OBJ && key[0] !== '$' && hasOwn(data, key)) ||
+      hasSetupBinding(setupState, key) ||
+      ((normalizedProps = propsOptions[0]) && hasOwn(normalizedProps, key)) ||
+      hasOwn(ctx, key) ||
+      hasOwn(publicPropertiesMap, key) ||
+      hasOwn(appContext.config.globalProperties, key) ||
+      ((cssModules = type.__cssModules) && cssModules[key])
+    )
+  },
+
+  defineProperty(
+    target: ComponentRenderContext,
+    key: string,
+    descriptor: PropertyDescriptor,
+  ) {
+    if (descriptor.get != null) {
+      
+      target._.accessCache![key] = 0
+    } else if (hasOwn(descriptor, 'value')) {
+      this.set!(target, key, descriptor.value, null)
+    }
+    return Reflect.defineProperty(target, key, descriptor)
+  },
+}
+
+if (__DEV__ && !__TEST__) {
+  PublicInstanceProxyHandlers.ownKeys = (target: ComponentRenderContext) => {
+    warn(
+      `Avoid app logic that relies on enumerating keys on a component instance. ` +
+        `The keys will be empty in production mode to avoid performance overhead.`,
+    )
+    return Reflect.ownKeys(target)
+  }
+}
+
+export const RuntimeCompiledPublicInstanceProxyHandlers: ProxyHandler<any> =
+   extend({}, PublicInstanceProxyHandlers, {
+    get(target: ComponentRenderContext, key: string) {
+      
+      if ((key as any) === Symbol.unscopables) {
+        return
+      }
+      return PublicInstanceProxyHandlers.get!(target, key, target)
+    },
+    has(_: ComponentRenderContext, key: string) {
+      const has = key[0] !== '_' && !isGloballyAllowed(key)
+      if (__DEV__ && !has && PublicInstanceProxyHandlers.has!(_, key)) {
+        warn(
+          `Property ${JSON.stringify(
+            key,
+          )} should not start with _ which is a reserved prefix for Vue internals.`,
+        )
+      }
+      return has
+    },
+  })
+
+
+
+
+
+export function createDevRenderContext(instance: ComponentInternalInstance) {
+  const target: Record<string, any> = {}
+
+  
+  Object.defineProperty(target, `_`, {
+    configurable: true,
+    enumerable: false,
+    get: () => instance,
+  })
+
+  
+  Object.keys(publicPropertiesMap).forEach(key => {
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: false,
+      get: () => publicPropertiesMap[key](instance),
+      
+      
+      set: NOOP,
+    })
+  })
+
+  return target as ComponentRenderContext
+}
+
+
+export function exposePropsOnRenderContext(
+  instance: ComponentInternalInstance,
+): void {
+  const {
+    ctx,
+    propsOptions: [propsOptions],
+  } = instance
+  if (propsOptions) {
+    Object.keys(propsOptions).forEach(key => {
+      Object.defineProperty(ctx, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => instance.props[key],
+        set: NOOP,
+      })
+    })
+  }
+}
+
+
+export function exposeSetupStateOnRenderContext(
+  instance: ComponentInternalInstance,
+): void {
+  const { ctx, setupState } = instance
+  Object.keys(toRaw(setupState)).forEach(key => {
+    if (!setupState.__isScriptSetup) {
+      if (isReservedPrefix(key[0])) {
+        warn(
+          `setup() return property ${JSON.stringify(
+            key,
+          )} should not start with "$" or "_" ` +
+            `which are reserved prefixes for Vue internals.`,
+        )
+        return
+      }
+      Object.defineProperty(ctx, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => setupState[key],
+        set: NOOP,
+      })
+    }
+  })
+}
